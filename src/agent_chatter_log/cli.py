@@ -1,0 +1,350 @@
+"""Command line: ``chatter serve | flagged | tail | show | stats | score | export | stdio | ui``."""
+
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import json
+import sys
+import time
+from typing import Dict, List, Optional
+
+from . import __version__
+from .judge import OllamaJudge
+from .readability import DEFAULT_THRESHOLD, assess
+from .recorder import Recorder
+from .store import DEFAULT_DB, Store
+
+
+def _store(args) -> Store:
+    return Store(args.db, getattr(args, "jsonl", None))
+
+
+def _short(text: str, n: int = 100) -> str:
+    text = " ".join((text or "").split())
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def _print_row(r: Dict, width: int = 100) -> None:
+    score = "  n/a" if r["score"] is None else "%.2f" % r["score"]
+    mark = "!" if r["flagged"] else " "
+    print("%s #%-6d %s %s  %s -> %s  [%s]" % (mark, r["id"], r["ts"][11:19], score, r["sender"], r["receiver"], r["kind"]))
+    print("    " + _short(r["content"], width))
+    if r["flagged"]:
+        for reason in r["reasons"][:3]:
+            print("    - " + reason)
+
+
+def _make_judge(args) -> Optional[OllamaJudge]:
+    if not getattr(args, "judge", None):
+        return None
+    return OllamaJudge(args.judge, url=args.judge_url)
+
+
+def _alert(msg, verdict, row_id) -> None:
+    sys.stderr.write("chatter: FLAGGED #%d %s -> %s [%s]: %s\n" % (
+        row_id, msg.sender, msg.receiver, msg.kind, "; ".join(verdict.reasons[:2]) or "low score"))
+
+
+# ------------------------------------------------------------------ commands
+
+
+def cmd_serve(args) -> int:
+    from .proxy import DEFAULT_ROUTES, make_server, parse_routes
+
+    specs = {} if args.no_default_routes else dict(DEFAULT_ROUTES)
+    for r in args.route or []:
+        if "=" not in r:
+            print("chatter: --route wants NAME=URL[,protocol], got %r" % r, file=sys.stderr)
+            return 2
+        name, spec = r.split("=", 1)
+        specs[name.strip()] = spec.strip()
+    try:
+        routes = parse_routes(specs)
+    except ValueError as e:
+        print("chatter: %s" % e, file=sys.stderr)
+        return 2
+    if not _is_loopback(args.host) and not args.allow_remote:
+        print("chatter: refusing to listen on %s; the log holds private conversations. "
+              "Use --allow-remote if you really mean it." % args.host, file=sys.stderr)
+        return 2
+    store = _store(args)
+    recorder = Recorder(store, threshold=args.threshold, judge=_make_judge(args),
+                        on_flag=None if args.no_alerts else _alert)
+    server = make_server(args.host, args.port, routes, recorder, default_agent=args.agent, quiet=not args.verbose)
+    host = "[%s]" % args.host if ":" in args.host else args.host
+    print("Agent Chatter Log %s on http://%s:%d  (log: %s)" % (__version__, host, args.port, store.path))
+    for name, route in routes.items():
+        print("  http://%s:%d/%s/...  ->  %s%s" % (host, args.port, name, route.url,
+                                                   "  (%s)" % route.protocol if route.protocol else ""))
+    print("  browse: http://%s:%d/_chatter/" % (host, args.port))
+    sys.stdout.flush()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        recorder.close()
+        store.close()
+    return 0
+
+
+def cmd_ui(args) -> int:
+    from .proxy import make_server
+
+    store = _store(args)
+    recorder = Recorder(store)
+    server = make_server("127.0.0.1", args.port, {}, recorder, quiet=True)
+    print("Browse the log at http://127.0.0.1:%d/_chatter/  (log: %s)" % (args.port, store.path))
+    sys.stdout.flush()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+def cmd_list(args, flagged: Optional[bool]) -> int:
+    store = _store(args)
+    rows = store.query(flagged=flagged, limit=args.limit, search=args.search, sender=args.agent, since=args.since)
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return 0
+    for r in reversed(rows):
+        _print_row(r)
+    if not rows:
+        print("No %smessages logged yet." % ("flagged " if flagged else ""))
+    return 0
+
+
+def cmd_tail(args) -> int:
+    store = _store(args)
+    rows = store.query(flagged=True if args.flagged else None, limit=args.limit)
+    for r in reversed(rows):
+        _print_row(r)
+    last = rows[0]["id"] if rows else 0
+    if not args.follow:
+        return 0
+    try:
+        while True:
+            time.sleep(args.interval)
+            new = store.query(flagged=True if args.flagged else None, after_id=last, limit=500, newest_first=False)
+            for r in new:
+                _print_row(r)
+                last = r["id"]
+            sys.stdout.flush()
+    except KeyboardInterrupt:
+        return 0
+
+
+def cmd_show(args) -> int:
+    store = _store(args)
+    r = store.get(args.id)
+    if r is None:
+        print("No message #%d." % args.id, file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(r, ensure_ascii=False, indent=2))
+        return 0
+    print("#%d  %s  %s -> %s  [%s]  route=%s protocol=%s" % (r["id"], r["ts"], r["sender"], r["receiver"],
+                                                         r["kind"], r["route"], r["protocol"]))
+    print("score: %s  flagged: %s" % ("n/a" if r["score"] is None else "%.2f" % r["score"], r["flagged"]))
+    for reason in r["reasons"]:
+        print("  - " + reason)
+    print("-" * 60)
+    print(r["content"])
+    return 0
+
+
+def cmd_stats(args) -> int:
+    s = _store(args).stats()
+    if args.json:
+        print(json.dumps(s, indent=2))
+        return 0
+    print("%d messages, %d flagged" % (s["total"], s["flagged"]))
+    for p in s["pairs"]:
+        print("  %-40s %5d  (%d flagged)" % ("%s -> %s" % (p["sender"], p["receiver"]), p["n"], p["f"] or 0))
+    return 0
+
+
+def cmd_score(args) -> int:
+    if args.text is not None:
+        text = args.text
+    elif args.file and args.file != "-":
+        with open(args.file, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    else:
+        text = sys.stdin.read()
+    v = assess(text, args.threshold)
+    judge = _make_judge(args)
+    if judge and judge.wants(v.score, v.hard):
+        answer = judge.ask(text)
+        if answer is not None:
+            v.flagged = not answer
+            v.reasons.append("local model judged it %s" % ("readable" if answer else "unreadable"))
+    print(json.dumps(v.to_dict(), ensure_ascii=False, indent=2))
+    return 1 if v.flagged else 0
+
+
+def cmd_export(args) -> int:
+    store = _store(args)
+    out = open(args.output, "w", encoding="utf-8") if args.output else sys.stdout
+    n = 0
+    try:
+        for r in store.iter_all():
+            if args.flagged and not r["flagged"]:
+                continue
+            out.write(json.dumps(r, ensure_ascii=False) + "\n")
+            n += 1
+    finally:
+        if out is not sys.stdout:
+            out.close()
+    if args.output:
+        print("Wrote %d messages to %s" % (n, args.output), file=sys.stderr)
+    return 0
+
+
+def cmd_rescore(args) -> int:
+    store = _store(args)
+    recorder = Recorder(store, threshold=args.threshold, judge=_make_judge(args))
+    changed = 0
+    from .extract import UNSCORED_KINDS, Message
+
+    for r in list(store.iter_all()):
+        if r["kind"] in UNSCORED_KINDS:
+            continue
+        v = recorder.score(Message(r["sender"], r["receiver"], r["role"], r["kind"], r["content"] or ""))
+        if v is not None and (bool(v.flagged) != r["flagged"] or r["score"] is None
+                              or abs((r["score"] or 0) - v.score) > 1e-6):
+            store.update_verdict(r["id"], v)
+            changed += 1
+    print("Rescored; %d messages changed." % changed)
+    return 0
+
+
+def cmd_stdio(args) -> int:
+    from . import stdio_tap
+
+    cmd = list(args.command)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        print("chatter stdio: give the server command after --", file=sys.stderr)
+        return 2
+    store = _store(args)
+    recorder = Recorder(store, threshold=args.threshold, judge=_make_judge(args),
+                        on_flag=None if args.no_alerts else _alert)
+    try:
+        return stdio_tap.run(cmd, recorder, args.name, agent=args.agent or "client", protocol=args.protocol)
+    finally:
+        recorder.close()
+        store.close()
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+# ------------------------------------------------------------------ parser
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="chatter", description="Log agent-to-agent messages and flag unreadable ones.")
+    p.add_argument("--version", action="version", version="%(prog)s " + __version__)
+    p.add_argument("--db", default=str(DEFAULT_DB), help="SQLite log file (default: %(default)s, or $CHATTER_DB)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def judge_opts(sp):
+        sp.add_argument("--judge", metavar="MODEL", help="ask a local Ollama model about borderline messages")
+        sp.add_argument("--judge-url", default="http://127.0.0.1:11434", help="Ollama URL (loopback only)")
+
+    s = sub.add_parser("serve", help="run the logging proxy")
+    s.add_argument("--host", default="127.0.0.1")
+    s.add_argument("--port", type=int, default=8787)
+    s.add_argument("--route", action="append", metavar="NAME=URL[,protocol]",
+                   help="add or replace an upstream; protocol is anthropic, openai, openai-responses, "
+                        "ollama-chat, ollama-generate, mcp, a2a or generic (default: detect)")
+    s.add_argument("--no-default-routes", action="store_true", help="only use --route entries")
+    s.add_argument("--agent", help="label for the calling agent when the URL and headers don't name one")
+    s.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD, help="flag below this score")
+    s.add_argument("--jsonl", help="also append every logged message to this JSONL file")
+    s.add_argument("--no-alerts", action="store_true", help="don't print flagged messages to stderr")
+    s.add_argument("--allow-remote", action="store_true", help="allow listening on a non-loopback address")
+    s.add_argument("-v", "--verbose", action="store_true", help="print one line per request")
+    judge_opts(s)
+    s.set_defaults(func=cmd_serve)
+
+    s = sub.add_parser("ui", help="browse the log in a local page without running the proxy")
+    s.add_argument("--port", type=int, default=8788)
+    s.set_defaults(func=cmd_ui)
+
+    for name, flagged, helptext in (("flagged", True, "list flagged messages"), ("list", None, "list messages")):
+        s = sub.add_parser(name, help=helptext)
+        s.add_argument("-n", "--limit", type=int, default=20)
+        s.add_argument("-q", "--search", help="only messages containing this text")
+        s.add_argument("--agent", help="only messages from or to this agent (substring)")
+        s.add_argument("--since", help="ISO time, e.g. 2026-12-18T00:00")
+        s.add_argument("--json", action="store_true")
+        s.set_defaults(func=lambda a, f=flagged: cmd_list(a, f))
+
+    s = sub.add_parser("tail", help="show the newest messages, optionally following")
+    s.add_argument("-n", "--limit", type=int, default=10)
+    s.add_argument("-f", "--follow", action="store_true")
+    s.add_argument("--flagged", action="store_true")
+    s.add_argument("--interval", type=float, default=1.0)
+    s.set_defaults(func=cmd_tail)
+
+    s = sub.add_parser("show", help="show one message in full")
+    s.add_argument("id", type=int)
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_show)
+
+    s = sub.add_parser("stats", help="counts per sender/receiver pair")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_stats)
+
+    s = sub.add_parser("score", help="score text from an argument, a file or stdin (exit 1 if flagged)")
+    s.add_argument("file", nargs="?", help="file to read, or - for stdin")
+    s.add_argument("-t", "--text", help="score this text")
+    s.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD)
+    judge_opts(s)
+    s.set_defaults(func=cmd_score)
+
+    s = sub.add_parser("export", help="write the log as JSONL")
+    s.add_argument("-o", "--output")
+    s.add_argument("--flagged", action="store_true")
+    s.set_defaults(func=cmd_export)
+
+    s = sub.add_parser("rescore", help="re-run scoring over the whole log (after changing the threshold or judge)")
+    s.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD)
+    judge_opts(s)
+    s.set_defaults(func=cmd_rescore)
+
+    s = sub.add_parser("stdio", help="wrap a stdio MCP server and log its JSON-RPC traffic")
+    s.add_argument("--name", required=True, help="name for this server in the log, e.g. filesystem")
+    s.add_argument("--agent", help="label for the client side (default: client)")
+    s.add_argument("--protocol", default="mcp", choices=["mcp", "a2a"])
+    s.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD)
+    s.add_argument("--jsonl")
+    s.add_argument("--no-alerts", action="store_true")
+    judge_opts(s)
+    s.add_argument("command", nargs=argparse.REMAINDER, help="-- server command and arguments")
+    s.set_defaults(func=cmd_stdio)
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    return args.func(args) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
