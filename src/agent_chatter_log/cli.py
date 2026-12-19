@@ -41,6 +41,10 @@ def _make_judge(args) -> Optional[OllamaJudge]:
     return OllamaJudge(args.judge, url=args.judge_url)
 
 
+def _secret_opts(args) -> dict:
+    return {"redact_secrets": not args.no_redact, "flag_secrets": not args.no_flag_secrets}
+
+
 def _alert(msg, verdict, row_id) -> None:
     sys.stderr.write("chatter: FLAGGED #%d %s -> %s [%s]: %s\n" % (
         row_id, msg.sender, msg.receiver, msg.kind, "; ".join(verdict.reasons[:2]) or "low score"))
@@ -70,7 +74,7 @@ def cmd_serve(args) -> int:
         return 2
     store = _store(args)
     recorder = Recorder(store, threshold=args.threshold, judge=_make_judge(args),
-                        on_flag=None if args.no_alerts else _alert)
+                        on_flag=None if args.no_alerts else _alert, **_secret_opts(args))
     server = make_server(args.host, args.port, routes, recorder, default_agent=args.agent, quiet=not args.verbose)
     host = "[%s]" % args.host if ":" in args.host else args.host
     print("Agent Chatter Log %s on http://%s:%d  (log: %s)" % (__version__, host, args.port, store.path))
@@ -236,7 +240,7 @@ def cmd_stdio(args) -> int:
         return 2
     store = _store(args)
     recorder = Recorder(store, threshold=args.threshold, judge=_make_judge(args),
-                        on_flag=None if args.no_alerts else _alert)
+                        on_flag=None if args.no_alerts else _alert, **_secret_opts(args))
     try:
         return stdio_tap.run(cmd, recorder, args.name, agent=args.agent or "client", protocol=args.protocol)
     finally:
@@ -262,6 +266,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--db", default=str(DEFAULT_DB), help="SQLite log file (default: %(default)s, or $CHATTER_DB)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    def secret_opts(sp):
+        sp.add_argument("--no-redact", action="store_true",
+                        help="store API keys, tokens and passwords as they are (default: mask them)")
+        sp.add_argument("--no-flag-secrets", action="store_true",
+                        help="mask secrets but don't flag the messages that carry them")
+
     def judge_opts(sp):
         sp.add_argument("--judge", metavar="MODEL", help="ask a local Ollama model about borderline messages")
         sp.add_argument("--judge-url", default="http://127.0.0.1:11434", help="Ollama URL (loopback only)")
@@ -280,6 +290,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--allow-remote", action="store_true", help="allow listening on a non-loopback address")
     s.add_argument("-v", "--verbose", action="store_true", help="print one line per request")
     judge_opts(s)
+    secret_opts(s)
     s.set_defaults(func=cmd_serve)
 
     s = sub.add_parser("ui", help="browse the log in a local page without running the proxy")
@@ -336,6 +347,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--jsonl")
     s.add_argument("--no-alerts", action="store_true")
     judge_opts(s)
+    secret_opts(s)
     s.add_argument("command", nargs=argparse.REMAINDER, help="-- server command and arguments")
     s.set_defaults(func=cmd_stdio)
     return p

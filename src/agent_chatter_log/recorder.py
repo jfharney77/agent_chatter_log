@@ -16,6 +16,7 @@ from typing import Callable, List, Optional
 from .extract import UNSCORED_KINDS, Context, Extracted, Message, load_json, parse_request, parse_response
 from .judge import OllamaJudge
 from .readability import DEFAULT_THRESHOLD, Verdict, assess
+from .redact import redact
 from .store import Store, now_iso
 
 # Called with (message, verdict, row id) for every newly stored flagged message.
@@ -34,8 +35,11 @@ class Exchange:
 
 class Recorder:
     def __init__(self, store: Store, threshold: float = DEFAULT_THRESHOLD,
-                 judge: Optional[OllamaJudge] = None, on_flag: Optional[AlertHook] = None):
+                 judge: Optional[OllamaJudge] = None, on_flag: Optional[AlertHook] = None,
+                 redact_secrets: bool = True, flag_secrets: bool = True):
         self.store = store
+        self.redact_secrets = redact_secrets
+        self.flag_secrets = flag_secrets
         self.threshold = threshold
         self.judge = judge
         self.on_flag = on_flag
@@ -80,9 +84,25 @@ class Recorder:
                     v.reasons.append("local model (%s) judged it readable" % self.judge.model)
         return v
 
+    def prepare(self, m: Message) -> Optional[Verdict]:
+        """Mask secrets in ``m`` (in place) and score it."""
+        secrets: List[str] = []
+        if self.redact_secrets and m.content:
+            m.content, secrets = redact(m.content)
+        v = self.score(m)
+        if secrets and v is not None:
+            counts = {k: secrets.count(k) for k in dict.fromkeys(secrets)}
+            v.reasons.append("contains %s (masked in the log)" % ", ".join(
+                "%d %s" % (n, k) if n > 1 else k for k, n in counts.items()))
+            v.details["secrets"] = counts
+            if self.flag_secrets:
+                v.flagged = True
+                v.hard = True
+        return v
+
     def _store(self, messages: List[Message], conversation, channel, route, protocol, ts) -> None:
         for m in messages:
-            v = self.score(m)
+            v = self.prepare(m)
             new_id = self.store.add(m, v, conversation=conversation, channel=channel, route=route,
                                     protocol=protocol, ts=ts)
             if new_id and v is not None and v.flagged and self.on_flag:
