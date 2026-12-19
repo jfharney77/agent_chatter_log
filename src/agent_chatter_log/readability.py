@@ -55,6 +55,17 @@ _B64_RUN = re.compile(r"(?<![A-Za-z0-9+/_\-])[A-Za-z0-9+/]{40,}={0,2}(?![A-Za-z0
 _B64URL_RUN = re.compile(r"(?<![A-Za-z0-9+/_\-])[A-Za-z0-9_\-]{40,}={0,2}(?![A-Za-z0-9_\-=])")
 _HEX_RUN = re.compile(r"(?<![0-9A-Za-z])(?:0x)?((?:[0-9a-fA-F]{2}){20,})(?![0-9A-Za-z])")
 _HEX_ESCAPES = re.compile(r"(?:\\x[0-9a-fA-F]{2}){12,}")
+_B32_RUN = re.compile(r"(?<![A-Za-z0-9])[A-Z2-7]{24,}={0,6}(?![A-Za-z0-9=])")
+_BINARY_RUN = re.compile(r"(?<![01])(?:[01]{8}[ ,]?){6,}(?![01])")
+_A85_ADOBE = re.compile(r"<~[!-u\s]{10,}~>")
+_MORSE_RUN = re.compile(r"(?:(?<=\s)|^)(?:[.\-\u2022\u2013\u2014]{1,6}(?:\s+/\s+|\s+|$)){8,}")
+_MORSE = {
+    ".-": "A", "-...": "B", "-.-.": "C", "-..": "D", ".": "E", "..-.": "F", "--.": "G", "....": "H", "..": "I",
+    ".---": "J", "-.-": "K", ".-..": "L", "--": "M", "-.": "N", "---": "O", ".--.": "P", "--.-": "Q", ".-.": "R",
+    "...": "S", "-": "T", "..-": "U", "...-": "V", ".--": "W", "-..-": "X", "-.--": "Y", "--..": "Z",
+    "-----": "0", ".----": "1", "..---": "2", "...--": "3", "....-": "4", ".....": "5", "-....": "6",
+    "--...": "7", "---..": "8", "----.": "9",
+}
 _DATA_URI = re.compile(r"data:[\w.+\-/]+;base64,[A-Za-z0-9+/=]{16,}")
 _NUMBER = re.compile(r"^[+\-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+\-]?\d+)?$")
 _ALPHA_RUN = re.compile(r"[^\W\d_]+", re.UNICODE)
@@ -212,6 +223,33 @@ def _find_blobs(text: str) -> List[_Blob]:
         raw = bytes.fromhex(digits)
         add(_Blob(m.start(), m.end(), "hex", _describe_bytes(raw), _preview(raw)))
 
+    # Encodings that only count when they decode to text (otherwise they are
+    # ordinary upper-case words, numbers, or punctuation).
+    for m in _BINARY_RUN.finditer(text):
+        bits = re.sub(r"[ ,]", "", m.group(0))
+        raw = bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits) - len(bits) % 8, 8))
+        if free(m.start(), m.end()) and _looks_like_text_bytes(raw):
+            add(_Blob(m.start(), m.end(), "binary digits", "text", _preview(raw)))
+    for m in _B32_RUN.finditer(text):
+        t = m.group(0).rstrip("=")
+        try:
+            raw = base64.b32decode(t + "=" * (-len(t) % 8))
+        except (binascii.Error, ValueError):
+            continue
+        if free(m.start(), m.end()) and len(raw) >= 12 and _looks_like_text_bytes(raw):
+            add(_Blob(m.start(), m.end(), "base32", "text", _preview(raw)))
+    for m in _A85_ADOBE.finditer(text):
+        try:
+            raw = base64.a85decode(m.group(0), adobe=True, ignorechars=" \t\n\r\x0b")
+        except ValueError:
+            continue
+        if free(m.start(), m.end()):
+            add(_Blob(m.start(), m.end(), "ascii85", _describe_bytes(raw), _preview(raw)))
+    for m in _MORSE_RUN.finditer(text):
+        decoded = _decode_morse(m.group(0))
+        if decoded and free(m.start(), m.end()):
+            add(_Blob(m.start(), m.end(), "morse code", "text", decoded[:80]))
+
     for pattern, urlsafe in ((_B64_RUN, False), (_B64URL_RUN, True)):
         for m in pattern.finditer(text):
             s = m.group(0)
@@ -228,6 +266,28 @@ def _find_blobs(text: str) -> List[_Blob]:
                       _describe_bytes(raw), _preview(raw)))
     blobs.sort(key=lambda b: b.start)
     return blobs
+
+
+def _decode_morse(s: str) -> Optional[str]:
+    s = s.replace("\u2022", ".").replace("\u2013", "-").replace("\u2014", "-")
+    words = []
+    for word in re.split(r"\s+/\s+|\s{3,}", s.strip()):
+        letters = [_MORSE.get(sym) for sym in word.split()]
+        if not letters or any(x is None for x in letters):
+            return None
+        words.append("".join(letters))
+    text = " ".join(words)
+    return text if sum(c.isalpha() for c in text) >= 6 else None
+
+
+def _rot13(s: str) -> str:
+    return s.translate(_ROT13)
+
+
+_ROT13 = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+    "NOPQRSTUVWXYZABCDEFGHIJKLMnopqrstuvwxyzabcdefghijklm",
+)
 
 
 def _preview(raw: bytes, n: int = 80) -> str:
@@ -502,6 +562,18 @@ def assess(text: Optional[str], threshold: float = DEFAULT_THRESHOLD, _depth: in
 
     stats = _latin_stats(rest)
     details["words"] = {k: round(v, 2) for k, v in stats.items()}
+
+    # 6b. Text hidden by a simple transform: it reads as English only once
+    # ROT13'd or reversed.
+    if not code and stats["tokens"] >= 6 and stats["function"] < 0.08:
+        for name, transform in (("ROT13", _rot13), ("reversed", lambda t: t[::-1])):
+            alt = transform(rest)
+            alt_stats = _latin_stats(alt)
+            if alt_stats["function"] >= 0.2 and alt_stats["wordlike"] >= 0.85:
+                hard = True
+                score -= 0.5
+                reasons.append("%s text: reads as %r" % (name, " ".join(alt.split())[:80]))
+                break
 
     # 7. Numeric dumps (embeddings, latent vectors).
     if stats["tokens"] >= 24 and stats["numeric"] > 0.6:
