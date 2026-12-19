@@ -60,3 +60,10 @@ def test_recorder_options(store):
     m = Message("a", "b", "user", "text", "use %s for the call please" % KEYS["github-token"])
     rec.prepare(m)
     assert KEYS["github-token"] in m.content
+
+
+def test_masks_do_not_count_against_readability(store):
+    rec = Recorder(store)
+    v = rec.prepare(Message("a", "b", "user", "text", "Here is my key %s, pass it on." % KEYS["anthropic-key"]))
+    assert v.score == 1.0
+    assert v.flagged and v.reasons == ["contains anthropic-key (masked in the log)"]

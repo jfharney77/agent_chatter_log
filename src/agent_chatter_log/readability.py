@@ -66,6 +66,7 @@ _MORSE = {
     "-----": "0", ".----": "1", "..---": "2", "...--": "3", "....-": "4", ".....": "5", "-....": "6",
     "--...": "7", "---..": "8", "----.": "9",
 }
+_REDACTED = re.compile(r"\[REDACTED:[\w\-]+:[0-9a-f]{6}\]")
 _DATA_URI = re.compile(r"data:[\w.+\-/]+;base64,[A-Za-z0-9+/=]{16,}")
 _NUMBER = re.compile(r"^[+\-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+\-]?\d+)?$")
 _ALPHA_RUN = re.compile(r"[^\W\d_]+", re.UNICODE)
@@ -411,6 +412,8 @@ def assess(text: Optional[str], threshold: float = DEFAULT_THRESHOLD, _depth: in
         text = ""
     if not isinstance(text, str):
         text = str(text)
+    # Masks left by redact.py are ours, not the agent's: don't score them.
+    text = _REDACTED.sub("[redacted]", text)
     reasons: List[str] = []
     details: Dict[str, object] = {}
     hard = False
