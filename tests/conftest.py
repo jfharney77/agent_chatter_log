@@ -69,6 +69,14 @@ class FakeUpstream:
         self.server.server_close()
 
 
+@pytest.fixture(autouse=True)
+def no_user_config(tmp_path, monkeypatch):
+    """Keep a real ~/.agent_chatter_log/config.json out of the tests."""
+    from agent_chatter_log import config
+    monkeypatch.setattr(config, "DEFAULT_PATH", tmp_path / "no-such-config.json")
+    monkeypatch.delenv("CHATTER_CONFIG", raising=False)
+
+
 @pytest.fixture
 def upstream():
     u = FakeUpstream()

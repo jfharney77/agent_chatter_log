@@ -11,6 +11,7 @@ import time
 from typing import Dict, List, Optional
 
 from . import __version__
+from . import config as config_mod
 from .judge import OllamaJudge
 from .readability import DEFAULT_THRESHOLD, assess
 from .recorder import Recorder
@@ -58,6 +59,11 @@ def cmd_serve(args) -> int:
     from .proxy import DEFAULT_ROUTES, make_server, parse_routes
 
     specs = {} if args.no_default_routes else dict(DEFAULT_ROUTES)
+    try:
+        specs.update(config_mod.route_specs(args.cfg))
+    except SystemExit as e:
+        print(e, file=sys.stderr)
+        return 2
     for r in args.route or []:
         if "=" not in r:
             print("chatter: --route wants NAME=URL[,protocol], got %r" % r, file=sys.stderr)
@@ -296,10 +302,26 @@ def _is_loopback(host: str) -> bool:
 # ------------------------------------------------------------------ parser
 
 
-def build_parser() -> argparse.ArgumentParser:
+def cmd_config(args) -> int:
+    if args.example:
+        print(json.dumps(config_mod.EXAMPLE, indent=2))
+        return 0
+    cfg = dict(args.cfg)
+    path = cfg.pop("_path", None) or str(config_mod.path_from(args.config))
+    print("# config file: %s%s" % (path, "" if args.cfg else " (not found; using built-in defaults)"))
+    print("# log database: %s" % args.db)
+    print(json.dumps(cfg, indent=2))
+    return 0
+
+
+def build_parser(cfg: Optional[Dict] = None) -> argparse.ArgumentParser:
+    cfg = cfg or {}
     p = argparse.ArgumentParser(prog="chatter", description="Log agent-to-agent messages and flag unreadable ones.")
     p.add_argument("--version", action="version", version="%(prog)s " + __version__)
+    p.add_argument("--config", help="JSON config file (default: $CHATTER_CONFIG or %s)" % config_mod.DEFAULT_PATH)
     p.add_argument("--db", default=str(DEFAULT_DB), help="SQLite log file (default: %(default)s, or $CHATTER_DB)")
+    p.set_defaults(**config_mod.defaults_for(p, cfg))
+    p.set_defaults(cfg=cfg)
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def secret_opts(sp):
@@ -395,11 +417,26 @@ def build_parser() -> argparse.ArgumentParser:
     secret_opts(s)
     s.add_argument("command", nargs=argparse.REMAINDER, help="-- server command and arguments")
     s.set_defaults(func=cmd_stdio)
+
+    s = sub.add_parser("config", help="show the config in use, or print an example config file")
+    s.add_argument("--example", action="store_true")
+    s.set_defaults(func=cmd_config)
+
+    for sp in sub.choices.values():
+        sp.set_defaults(**config_mod.defaults_for(sp, cfg))
     return p
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    args = build_parser().parse_args(argv)
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config")
+    known, _ = pre.parse_known_args(argv)
+    try:
+        cfg = config_mod.load(known.config)
+    except SystemExit as e:
+        print(e, file=sys.stderr)
+        return 2
+    args = build_parser(cfg).parse_args(argv)
     return args.func(args) or 0
 
 
