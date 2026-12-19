@@ -243,6 +243,15 @@ class Store:
             "kinds": [dict(k) for k in kinds],
         }
 
+    def conversations(self, limit: int = 30, flagged_only: bool = False) -> List[Dict[str, Any]]:
+        """Newest conversations first, with counts and who took part."""
+        sql = ("SELECT conversation, COUNT(*) n, SUM(flagged) f, MIN(ts) first_ts, MAX(ts) last_ts, MAX(id) last_id, "
+               "GROUP_CONCAT(DISTINCT sender) senders FROM messages WHERE conversation IS NOT NULL "
+               "GROUP BY conversation %s ORDER BY last_id DESC LIMIT ?" % ("HAVING SUM(flagged) > 0" if flagged_only else ""))
+        with self._lock:
+            rows = self._conn.execute(sql, (int(limit),)).fetchall()
+        return [dict(r, f=r["f"] or 0, senders=sorted(set((r["senders"] or "").split(",")) - {""})) for r in rows]
+
     def iter_all(self) -> Iterable[Dict[str, Any]]:
         last = 0
         while True:

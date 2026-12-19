@@ -240,6 +240,43 @@ def cmd_review(args) -> int:
     return 0 if n == len(args.ids) else 1
 
 
+def cmd_conversation(args) -> int:
+    store = _store(args)
+    if args.target is None:
+        rows = store.conversations(limit=args.limit, flagged_only=args.flagged)
+        if args.json:
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
+            return 0
+        for c in rows:
+            print("%-40s %4d messages %3d flagged  %s .. %s  %s" % (
+                c["conversation"][:40], c["n"], c["f"], c["first_ts"][:19], c["last_ts"][11:19],
+                ", ".join(c["senders"][:4])))
+        if not rows:
+            print("No conversations logged yet.")
+        return 0
+    conv = args.target
+    if conv.isdigit():
+        r = store.get(int(conv))
+        if r is None:
+            print("No message #%s." % conv, file=sys.stderr)
+            return 1
+        conv = r["conversation"]
+        if conv is None:
+            print("Message #%s isn't part of a conversation." % args.target, file=sys.stderr)
+            return 1
+    rows = store.query(conversation=conv, limit=args.limit, newest_first=False)
+    if not rows:
+        print("No conversation %r." % conv, file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return 0
+    print("conversation %s: %d messages" % (conv, len(rows)))
+    for r in rows:
+        _print_row(r, width=args.width)
+    return 0
+
+
 def cmd_stats(args) -> int:
     s = _store(args).stats()
     if args.json:
@@ -430,6 +467,15 @@ def build_parser(cfg: Optional[Dict] = None) -> argparse.ArgumentParser:
     g.add_argument("--clear", action="store_true", help="remove the mark")
     s.add_argument("--note", help="why")
     s.set_defaults(func=cmd_review)
+
+    s = sub.add_parser("conversation", aliases=["conv"],
+                       help="list conversations, or show one in order (by conversation key or any message id)")
+    s.add_argument("target", nargs="?", help="a message id or conversation key; omit to list conversations")
+    s.add_argument("-n", "--limit", type=int, default=500)
+    s.add_argument("--flagged", action="store_true", help="when listing, only conversations with flags")
+    s.add_argument("--width", type=int, default=160, help="characters of each message to show")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_conversation)
 
     s = sub.add_parser("stats", help="counts per sender/receiver pair")
     s.add_argument("--json", action="store_true")

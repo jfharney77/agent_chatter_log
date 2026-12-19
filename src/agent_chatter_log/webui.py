@@ -10,7 +10,7 @@ from __future__ import annotations
 import html
 import json
 from typing import Any, Dict, List
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 STYLE = """
 body{font:14px/1.45 system-ui,sans-serif;margin:0;background:#fafafa;color:#222}
@@ -45,7 +45,7 @@ def _header(stats: Dict[str, Any], q: Dict[str, str]) -> str:
         "<header><strong>Agent Chatter Log</strong>"
         "<span>%d messages</span><a href='/_chatter/?flagged=1'>%d flagged</a>"
         "<span class='muted' style='color:#ccc'>%d not reviewed</span>"
-        "<a href='/_chatter/'>all</a><a href='/_chatter/stats'>stats</a>"
+        "<a href='/_chatter/'>all</a><a href='/_chatter/c/'>conversations</a><a href='/_chatter/stats'>stats</a>"
         "<form method='get' action='/_chatter/'>"
         "<input name='q' placeholder='search text or agent' value='%s'>"
         "<label><input type='checkbox' name='flagged' value='1'%s> flagged only</label> "
@@ -117,6 +117,29 @@ def handle(handler) -> None:
         handler.send_bytes(200, "text/html; charset=utf-8", _page("Agent Chatter Log stats", body))
         return
 
+    if path == "/_chatter/c":
+        convs = store.conversations(limit=100, flagged_only=q.get("flagged") == "1")
+        rows = "".join(
+            "<tr class='%s'><td><a href='/_chatter/c/%s'>%s</a></td><td>%d</td><td>%d</td><td>%s</td>"
+            "<td class='muted'>%s .. %s</td></tr>"
+            % ("flag" if c["f"] else "", _e(quote(c["conversation"], safe="")), _e(c["conversation"][:48]),
+               c["n"], c["f"], _e(", ".join(c["senders"][:5])), _e(c["first_ts"]), _e(c["last_ts"]))
+            for c in convs)
+        body = _header(stats, q) + (
+            "<main><h3>Conversations</h3><p><a href='/_chatter/c/?flagged=1'>only those with flags</a></p>"
+            "<table><tr><th>conversation</th><th>messages</th><th>flagged</th><th>senders</th>"
+            "<th>time (UTC)</th></tr>%s</table></main>" % rows)
+        handler.send_bytes(200, "text/html; charset=utf-8", _page("Conversations", body))
+        return
+
+    if path.startswith("/_chatter/c/"):
+        conv = unquote(path[len("/_chatter/c/"):])
+        rows = store.query(conversation=conv, limit=2000, newest_first=False)
+        body = _header(stats, {}) + "<main><h3>Conversation %s</h3><p class='muted'>%d messages, oldest first</p>%s</main>" % (
+            _e(conv), len(rows), _rows(rows))
+        handler.send_bytes(200 if rows else 404, "text/html; charset=utf-8", _page("Conversation", body))
+        return
+
     if path.startswith("/_chatter/m/"):
         tail = path.rsplit("/", 1)[-1]
         r = store.get(int(tail)) if tail.isdigit() else None
@@ -132,7 +155,9 @@ def handle(handler) -> None:
             "<h3>Why</h3><div class='pre full'>%s</div><h3>Meta</h3><div class='pre full'>%s</div></main>"
             % (r["id"], _e(r["sender"]), _e(r["receiver"]), _e(r["kind"]), _e(r["ts"]),
                "n/a" if r["score"] is None else "%.2f" % r["score"], " · <b class='bad'>FLAGGED</b>" if r["flagged"] else "",
-               _e(r["route"]), _e(r["protocol"]), _e(r["conversation"]), _e(r["position"]), r["length"] or 0,
+               _e(r["route"]), _e(r["protocol"]),
+               "<a href='/_chatter/c/%s'>%s</a>" % (_e(quote(r["conversation"], safe="")), _e(r["conversation"]))
+               if r["conversation"] else "none", _e(r["position"]), r["length"] or 0,
                " (truncated)" if r["truncated"] else "",
                "".join("<div>%s</div>" % _e(x) for x in r.get("reasons") or []),
                "<p>Reviewed as <b>%s</b>%s. Change it with <code>chatter review %d --ok|--confirm|--clear</code>.</p>"
