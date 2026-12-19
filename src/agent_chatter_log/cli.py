@@ -6,6 +6,7 @@ import argparse
 import ipaddress
 import json
 import sys
+import threading
 import time
 from typing import Dict, List, Optional
 
@@ -76,6 +77,7 @@ def cmd_serve(args) -> int:
     recorder = Recorder(store, threshold=args.threshold, judge=_make_judge(args),
                         on_flag=None if args.no_alerts else _alert, **_secret_opts(args))
     server = make_server(args.host, args.port, routes, recorder, default_agent=args.agent, quiet=not args.verbose)
+    stop_pruning = _start_pruner(store, args.retain_days, args.retain_rows)
     host = "[%s]" % args.host if ":" in args.host else args.host
     print("Agent Chatter Log %s on http://%s:%d  (log: %s)" % (__version__, host, args.port, store.path))
     for name, route in routes.items():
@@ -88,9 +90,43 @@ def cmd_serve(args) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        stop_pruning.set()
         server.server_close()
         recorder.close()
         store.close()
+    return 0
+
+
+def _start_pruner(store: Store, days: Optional[float], rows: Optional[int]) -> threading.Event:
+    """Apply the retention limits now and then every hour while serving."""
+    stop = threading.Event()
+    if days is None and rows is None:
+        return stop
+
+    def loop() -> None:
+        while True:
+            try:
+                n = store.prune(older_than_days=days, keep_rows=rows)
+                if n:
+                    sys.stderr.write("chatter: pruned %d old messages\n" % n)
+            except Exception as e:  # never take the proxy down over housekeeping
+                sys.stderr.write("chatter: prune failed: %s\n" % e)
+            if stop.wait(3600):
+                return
+
+    threading.Thread(target=loop, name="chatter-prune", daemon=True).start()
+    return stop
+
+
+def cmd_prune(args) -> int:
+    if args.older_than is None and args.keep is None:
+        print("chatter prune: give --older-than DAYS and/or --keep ROWS", file=sys.stderr)
+        return 2
+    store = _store(args)
+    n = store.prune(older_than_days=args.older_than, keep_rows=args.keep, keep_flagged=args.keep_flagged)
+    if args.vacuum:
+        store.vacuum()
+    print("Removed %d messages." % n)
     return 0
 
 
@@ -289,6 +325,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-alerts", action="store_true", help="don't print flagged messages to stderr")
     s.add_argument("--allow-remote", action="store_true", help="allow listening on a non-loopback address")
     s.add_argument("-v", "--verbose", action="store_true", help="print one line per request")
+    s.add_argument("--retain-days", type=float, help="delete messages older than this many days (checked hourly)")
+    s.add_argument("--retain-rows", type=int, help="keep at most this many messages (checked hourly)")
     judge_opts(s)
     secret_opts(s)
     s.set_defaults(func=cmd_serve)
@@ -338,6 +376,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD)
     judge_opts(s)
     s.set_defaults(func=cmd_rescore)
+
+    s = sub.add_parser("prune", help="delete old messages from the log")
+    s.add_argument("--older-than", type=float, metavar="DAYS")
+    s.add_argument("--keep", type=int, metavar="ROWS", help="keep only the newest ROWS messages")
+    s.add_argument("--keep-flagged", action="store_true", help="never delete flagged messages")
+    s.add_argument("--vacuum", action="store_true", help="shrink the database file afterwards")
+    s.set_defaults(func=cmd_prune)
 
     s = sub.add_parser("stdio", help="wrap a stdio MCP server and log its JSON-RPC traffic")
     s.add_argument("--name", required=True, help="name for this server in the log, e.g. filesystem")

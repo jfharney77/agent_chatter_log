@@ -6,7 +6,7 @@ import json
 import os
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -131,6 +131,33 @@ class Store:
                  json.dumps(verdict.details, ensure_ascii=False, default=str), msg_id),
             )
             self._conn.commit()
+
+    def prune(self, older_than_days: Optional[float] = None, keep_rows: Optional[int] = None,
+              keep_flagged: bool = False) -> int:
+        """Delete old messages. Returns how many rows were removed."""
+        removed = 0
+        spare = " AND flagged = 0" if keep_flagged else ""
+        with self._lock:
+            if older_than_days is not None:
+                cutoff = (datetime.now(timezone.utc) - timedelta(days=older_than_days)).isoformat(
+                    timespec="milliseconds").replace("+00:00", "Z")
+                removed += self._conn.execute("DELETE FROM messages WHERE ts < ?" + spare, (cutoff,)).rowcount
+            if keep_rows is not None:
+                row = self._conn.execute(
+                    "SELECT id FROM messages WHERE 1=1%s ORDER BY id DESC LIMIT 1 OFFSET ?" % spare,
+                    (max(0, int(keep_rows) - 1),)).fetchone() if keep_rows > 0 else (None,)
+                if keep_rows <= 0:
+                    removed += self._conn.execute("DELETE FROM messages WHERE 1=1" + spare).rowcount
+                elif row is not None:
+                    removed += self._conn.execute("DELETE FROM messages WHERE id < ?" + spare, (row[0],)).rowcount
+            self._conn.commit()
+            if removed:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return removed
+
+    def vacuum(self) -> None:
+        with self._lock:
+            self._conn.execute("VACUUM")
 
     # ------------------------------------------------------------ reads
 
