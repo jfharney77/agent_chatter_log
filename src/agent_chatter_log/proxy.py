@@ -28,6 +28,7 @@ from typing import Dict, Optional, Tuple
 from urllib.parse import unquote, urlsplit
 from urllib.request import getproxies, proxy_bypass
 
+from .encoding import StreamDecoder, decode
 from .extract import (Context, Extracted, detect_protocol, generic_messages, load_json, parse_request,
                       rpc_response_messages, sha)
 from .recorder import Exchange, Recorder
@@ -101,7 +102,8 @@ class LiveStream:
     waiting for hours.
     """
 
-    def __init__(self, ctx: Context, req: Extracted, recorder: Recorder):
+    def __init__(self, ctx: Context, req: Extracted, recorder: Recorder, encoding: Optional[str] = None):
+        self.decoder = StreamDecoder(encoding)
         self.ctx = ctx
         self.req = req
         self.recorder = recorder
@@ -110,6 +112,7 @@ class LiveStream:
                                          ctx.session or ctx.agent)
 
     def feed(self, chunk: bytes) -> None:
+        chunk = self.decoder.feed(chunk)
         self.buf += chunk.replace(b"\r\n", b"\n")
         while b"\n\n" in self.buf:
             block, self.buf = self.buf.split(b"\n\n", 1)
@@ -285,7 +288,7 @@ class ChatterHandler(BaseHTTPRequestHandler):
         except (ValueError, OSError):
             self._send_json(400, {"error": "could not read request body"})
             return
-        parsed = load_json(body)
+        parsed = load_json(decode(body, self.headers.get("Content-Encoding"))[0])
         protocol = route.protocol or detect_protocol(tail, parsed)
         ctx = Context(
             agent=self._agent_label(agent_from_path, parsed),
@@ -321,11 +324,12 @@ class ChatterHandler(BaseHTTPRequestHandler):
         ctype = resp.getheader("Content-Type", "") or ""
         if "text/event-stream" in ctype and (ctx.protocol in ("mcp", "a2a")
                                              or (ctx.protocol == "generic" and self.command == "GET")):
-            req = parse_request(ctx, parsed, body)
+            plain, _ = decode(body, self.headers.get("Content-Encoding"))
+            req = parse_request(ctx, load_json(plain), plain)
             if req.messages:
                 self.server.recorder.submit_messages(req.messages, conversation=req.conversation, channel="http",
                                                      route=route.name, protocol=ctx.protocol)
-            live = LiveStream(ctx, req, self.server.recorder)
+            live = LiveStream(ctx, req, self.server.recorder, resp.getheader("Content-Encoding"))
             self.server.track(-1)  # a stream may stay open for hours; don't count it as pending
         try:
             self.send_response_only(resp.status, resp.reason)
@@ -378,6 +382,8 @@ class ChatterHandler(BaseHTTPRequestHandler):
                 response_type=resp.getheader("Content-Type", ""),
                 response_body=bytes(captured),
                 ts=now_iso(),
+                request_encoding=self.headers.get("Content-Encoding"),
+                response_encoding=resp.getheader("Content-Encoding"),
             ))
 
     # ------------------------------------------------------------ helpers

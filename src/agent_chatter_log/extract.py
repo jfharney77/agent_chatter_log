@@ -27,7 +27,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 SUBAGENT_TOOLS = {"Task", "Agent", "task", "agent", "dispatch_agent"}
 
 # Kinds that are opaque by design and should never be scored as "unreadable".
-UNSCORED_KINDS = {"image", "document", "redacted_thinking", "encrypted_reasoning", "audio", "file"}
+UNSCORED_KINDS = {"image", "document", "redacted_thinking", "encrypted_reasoning", "audio", "file", "encoded_body"}
 
 
 @dataclass

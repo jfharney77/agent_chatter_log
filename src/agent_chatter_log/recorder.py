@@ -13,6 +13,7 @@ import traceback
 from dataclasses import dataclass
 from typing import Callable, List, Optional
 
+from .encoding import decode
 from .extract import UNSCORED_KINDS, Context, Extracted, Message, load_json, parse_request, parse_response
 from .judge import OllamaJudge
 from .readability import DEFAULT_THRESHOLD, Verdict, assess
@@ -31,6 +32,8 @@ class Exchange:
     response_type: str
     response_body: bytes
     ts: str
+    request_encoding: Optional[str] = None
+    response_encoding: Optional[str] = None
 
 
 class Recorder:
@@ -113,12 +116,21 @@ class Recorder:
 
     def _handle_exchange(self, ex: Exchange) -> None:
         ctx = ex.ctx
-        body = load_json(ex.request_body)
-        req: Extracted = parse_request(ctx, body, ex.request_body)
-        resp_msgs = parse_response(ctx, req, ex.response_type, ex.response_body)
-        if ex.status >= 400 and not resp_msgs and ex.response_body:
+        request_body, req_problem = decode(ex.request_body, ex.request_encoding)
+        response_body, resp_problem = decode(ex.response_body, ex.response_encoding)
+        body = load_json(request_body)
+        req: Extracted = parse_request(ctx, body, request_body)
+        resp_msgs = parse_response(ctx, req, ex.response_type, response_body)
+        for problem, outbound in ((req_problem, True), (resp_problem, False)):
+            if problem:
+                peer = ctx.receiver_hint or ctx.route
+                snd, rcv = (ctx.agent, peer) if outbound else (peer, ctx.agent)
+                note = Message(snd, rcv, "user" if outbound else "assistant", "encoded_body",
+                               "[%s body not logged: %s]" % ("request" if outbound else "response", problem))
+                (req.messages if outbound else resp_msgs).append(note)
+        if ex.status >= 400 and not resp_msgs and response_body:
             resp_msgs = [Message(ctx.route, ctx.agent, "assistant", "http_error",
-                                 ex.response_body[:4000].decode("utf-8", "replace"),
+                                 response_body[:4000].decode("utf-8", "replace"),
                                  meta={"status": ex.status})]
         self._store(req.messages + resp_msgs, req.conversation, "http", ctx.route, ctx.protocol, ex.ts)
 
