@@ -47,10 +47,17 @@ CREATE INDEX IF NOT EXISTS messages_flagged ON messages(flagged, id);
 CREATE INDEX IF NOT EXISTS messages_ts ON messages(ts);
 """
 
+# Columns added after 0.1.0; older log files get them on open.
+MIGRATIONS = [
+    ("review", "TEXT"),        # NULL, 'ok' (false alarm) or 'confirmed'
+    ("review_note", "TEXT"),
+    ("reviewed_at", "TEXT"),
+]
+
 COLUMNS = [
     "id", "ts", "conversation", "position", "channel", "route", "protocol", "sender", "receiver",
     "role", "kind", "model", "content", "content_sha", "length", "truncated", "score", "flagged",
-    "verdict_kind", "reasons", "details", "meta",
+    "verdict_kind", "reasons", "details", "meta", "review", "review_note", "reviewed_at",
 ]
 
 
@@ -68,6 +75,10 @@ class Store:
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.executescript(SCHEMA)
+            have = {r[1] for r in self._conn.execute("PRAGMA table_info(messages)")}
+            for col, decl in MIGRATIONS:
+                if col not in have:
+                    self._conn.execute("ALTER TABLE messages ADD COLUMN %s %s" % (col, decl))
             self._conn.commit()
         try:  # the log holds private conversations: keep it to this user
             os.chmod(self.path, 0o600)
@@ -155,6 +166,19 @@ class Store:
                 self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         return removed
 
+    def review(self, msg_ids: List[int], verdict: Optional[str], note: Optional[str] = None) -> int:
+        """Mark messages 'ok' (false alarm) or 'confirmed'; None clears the mark."""
+        if verdict not in (None, "ok", "confirmed"):
+            raise ValueError("review must be 'ok', 'confirmed' or None")
+        with self._lock:
+            n = 0
+            for i in msg_ids:
+                n += self._conn.execute(
+                    "UPDATE messages SET review=?, review_note=?, reviewed_at=? WHERE id=?",
+                    (verdict, note, now_iso() if verdict else None, i)).rowcount
+            self._conn.commit()
+        return n
+
     def vacuum(self) -> None:
         with self._lock:
             self._conn.execute("VACUUM")
@@ -163,8 +187,14 @@ class Store:
 
     def query(self, *, flagged: Optional[bool] = None, limit: int = 50, after_id: Optional[int] = None,
               search: Optional[str] = None, sender: Optional[str] = None, since: Optional[str] = None,
-              newest_first: bool = True) -> List[Dict[str, Any]]:
+              newest_first: bool = True, hide_ok: bool = False,
+              conversation: Optional[str] = None) -> List[Dict[str, Any]]:
         where, args = [], []  # type: List[str], List[Any]
+        if hide_ok:
+            where.append("(review IS NULL OR review != 'ok')")
+        if conversation is not None:
+            where.append("conversation = ?")
+            args.append(conversation)
         if flagged is not None:
             where.append("flagged = ?")
             args.append(int(flagged))
@@ -196,8 +226,10 @@ class Store:
 
     def stats(self) -> Dict[str, Any]:
         with self._lock:
-            total, flagged = self._conn.execute(
-                "SELECT COUNT(*), COALESCE(SUM(flagged), 0) FROM messages").fetchone()
+            total, flagged, open_flags = self._conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(flagged), 0), "
+                "COALESCE(SUM(CASE WHEN flagged = 1 AND review IS NULL THEN 1 ELSE 0 END), 0) FROM messages"
+            ).fetchone()
             pairs = self._conn.execute(
                 "SELECT sender, receiver, COUNT(*) n, SUM(flagged) f FROM messages "
                 "GROUP BY sender, receiver ORDER BY f DESC, n DESC LIMIT 20").fetchall()
@@ -206,6 +238,7 @@ class Store:
         return {
             "total": total,
             "flagged": flagged,
+            "unreviewed": open_flags,
             "pairs": [dict(p) for p in pairs],
             "kinds": [dict(k) for k in kinds],
         }

@@ -44,12 +44,13 @@ def _header(stats: Dict[str, Any], q: Dict[str, str]) -> str:
     return (
         "<header><strong>Agent Chatter Log</strong>"
         "<span>%d messages</span><a href='/_chatter/?flagged=1'>%d flagged</a>"
+        "<span class='muted' style='color:#ccc'>%d not reviewed</span>"
         "<a href='/_chatter/'>all</a><a href='/_chatter/stats'>stats</a>"
         "<form method='get' action='/_chatter/'>"
         "<input name='q' placeholder='search text or agent' value='%s'>"
         "<label><input type='checkbox' name='flagged' value='1'%s> flagged only</label> "
         "<button>Search</button></form></header>"
-        % (stats["total"], stats["flagged"], _e(q.get("q", "")), " checked" if q.get("flagged") == "1" else "")
+        % (stats["total"], stats["flagged"], stats.get("unreviewed", 0), _e(q.get("q", "")), " checked" if q.get("flagged") == "1" else "")
     )
 
 
@@ -61,6 +62,9 @@ def _rows(rows: List[Dict[str, Any]]) -> str:
         score_html = "<span class='muted'>n/a</span>" if score is None else (
             "<span class='score %s'>%.2f</span>" % ("bad" if r["flagged"] else "ok", score))
         reasons = "".join("<div>%s</div>" % _e(x) for x in (r.get("reasons") or []))
+        if r.get("review"):
+            reasons += "<div class='muted'>reviewed: %s%s</div>" % (
+                _e(r["review"]), " (%s)" % _e(r["review_note"]) if r.get("review_note") else "")
         out.append(
             "<tr class='%s'><td><a href='/_chatter/m/%d'>%d</a></td><td class='muted'>%s</td>"
             "<td>%s<br>→ %s</td><td><span class='pill'>%s</span></td><td>%s</td>"
@@ -124,20 +128,27 @@ def handle(handler) -> None:
         body = _header(stats, {}) + (
             "<main><h2>Message %d</h2><p>%s → %s · <span class='pill'>%s</span> · %s · score %s%s</p>"
             "<p class='muted'>route %s · protocol %s · conversation %s · position %s · %d chars%s</p>"
-            "<div class='reasons'>%s</div><h3>Content</h3><div class='pre full'>%s</div>"
+            "<div class='reasons'>%s</div>%s<h3>Content</h3><div class='pre full'>%s</div>"
             "<h3>Why</h3><div class='pre full'>%s</div><h3>Meta</h3><div class='pre full'>%s</div></main>"
             % (r["id"], _e(r["sender"]), _e(r["receiver"]), _e(r["kind"]), _e(r["ts"]),
                "n/a" if r["score"] is None else "%.2f" % r["score"], " · <b class='bad'>FLAGGED</b>" if r["flagged"] else "",
                _e(r["route"]), _e(r["protocol"]), _e(r["conversation"]), _e(r["position"]), r["length"] or 0,
                " (truncated)" if r["truncated"] else "",
                "".join("<div>%s</div>" % _e(x) for x in r.get("reasons") or []),
+               "<p>Reviewed as <b>%s</b>%s. Change it with <code>chatter review %d --ok|--confirm|--clear</code>.</p>"
+               % (_e(r["review"]), (": " + _e(r["review_note"])) if r.get("review_note") else "", r["id"])
+               if r.get("review") else
+               "<p class='muted'>Not reviewed. <code>chatter review %d --ok</code> marks a false alarm, "
+               "<code>--confirm</code> a real problem.</p>" % r["id"] if r["flagged"] else "",
                _e(r["content"]), _e(details), _e(meta))
         )
         handler.send_bytes(200, "text/html; charset=utf-8", _page("Message %d" % r["id"], body))
         return
 
     if path == "/_chatter":
-        rows = store.query(flagged=True if q.get("flagged") == "1" else None, search=q.get("q") or None, limit=200)
+        only_flagged = q.get("flagged") == "1"
+        rows = store.query(flagged=True if only_flagged else None, search=q.get("q") or None, limit=200,
+                           hide_ok=only_flagged and q.get("all") != "1")
         nav = ""
         if len(rows) == 200:
             nav = "<p class='muted'>Showing the newest 200. Narrow it with search, or use <code>chatter export</code>.</p>"

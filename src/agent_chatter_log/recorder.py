@@ -17,6 +17,7 @@ from .encoding import decode
 from .extract import UNSCORED_KINDS, Context, Extracted, Message, load_json, parse_request, parse_response
 from .judge import OllamaJudge
 from .readability import DEFAULT_THRESHOLD, Verdict, assess
+from . import rules
 from .redact import redact
 from .store import Store, now_iso
 
@@ -39,8 +40,9 @@ class Exchange:
 class Recorder:
     def __init__(self, store: Store, threshold: float = DEFAULT_THRESHOLD,
                  judge: Optional[OllamaJudge] = None, on_flag: Optional[AlertHook] = None,
-                 redact_secrets: bool = True, flag_secrets: bool = True):
+                 redact_secrets: bool = True, flag_secrets: bool = True, ignore: Optional[list] = None):
         self.store = store
+        self.ignore = ignore or []
         self.redact_secrets = redact_secrets
         self.flag_secrets = flag_secrets
         self.threshold = threshold
@@ -101,6 +103,7 @@ class Recorder:
             if self.flag_secrets:
                 v.flagged = True
                 v.hard = True
+        rules.apply(self.ignore, m, v)
         return v
 
     def _store(self, messages: List[Message], conversation, channel, route, protocol, ts) -> None:

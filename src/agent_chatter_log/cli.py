@@ -30,11 +30,15 @@ def _short(text: str, n: int = 100) -> str:
 def _print_row(r: Dict, width: int = 100) -> None:
     score = "  n/a" if r["score"] is None else "%.2f" % r["score"]
     mark = "!" if r["flagged"] else " "
+    if r.get("review"):
+        mark = {"ok": "~", "confirmed": "!!"}.get(r["review"], mark)
     print("%s #%-6d %s %s  %s -> %s  [%s]" % (mark, r["id"], r["ts"][11:19], score, r["sender"], r["receiver"], r["kind"]))
     print("    " + _short(r["content"], width))
     if r["flagged"]:
         for reason in r["reasons"][:3]:
             print("    - " + reason)
+    if r.get("review"):
+        print("    reviewed: %s%s" % (r["review"], " (%s)" % r["review_note"] if r.get("review_note") else ""))
 
 
 def _make_judge(args) -> Optional[OllamaJudge]:
@@ -44,7 +48,16 @@ def _make_judge(args) -> Optional[OllamaJudge]:
 
 
 def _secret_opts(args) -> dict:
-    return {"redact_secrets": not args.no_redact, "flag_secrets": not args.no_flag_secrets}
+    return {"redact_secrets": not args.no_redact, "flag_secrets": not args.no_flag_secrets,
+            "ignore": _ignore_rules(args)}
+
+
+def _ignore_rules(args) -> list:
+    from . import rules
+    try:
+        return rules.parse(args.cfg.get("ignore"))
+    except ValueError as e:
+        raise SystemExit("chatter: %s" % e)
 
 
 def _alert(msg, verdict, row_id) -> None:
@@ -155,7 +168,8 @@ def cmd_ui(args) -> int:
 
 def cmd_list(args, flagged: Optional[bool]) -> int:
     store = _store(args)
-    rows = store.query(flagged=flagged, limit=args.limit, search=args.search, sender=args.agent, since=args.since)
+    rows = store.query(flagged=flagged, limit=args.limit, search=args.search, sender=args.agent, since=args.since,
+                       hide_ok=bool(flagged) and not args.all)
     if args.json:
         print(json.dumps(rows, ensure_ascii=False, indent=2))
         return 0
@@ -197,7 +211,10 @@ def cmd_show(args) -> int:
         return 0
     print("#%d  %s  %s -> %s  [%s]  route=%s protocol=%s" % (r["id"], r["ts"], r["sender"], r["receiver"],
                                                          r["kind"], r["route"], r["protocol"]))
-    print("score: %s  flagged: %s" % ("n/a" if r["score"] is None else "%.2f" % r["score"], r["flagged"]))
+    print("score: %s  flagged: %s%s" % ("n/a" if r["score"] is None else "%.2f" % r["score"], r["flagged"],
+                                        "  reviewed: %s" % r["review"] if r.get("review") else ""))
+    if r.get("review_note"):
+        print("note: " + r["review_note"])
     for reason in r["reasons"]:
         print("  - " + reason)
     print("-" * 60)
@@ -205,12 +222,20 @@ def cmd_show(args) -> int:
     return 0
 
 
+def cmd_review(args) -> int:
+    verdict = "ok" if args.ok else ("confirmed" if args.confirm else None)
+    n = _store(args).review(args.ids, verdict, args.note)
+    word = {"ok": "false alarm", "confirmed": "confirmed", None: "unreviewed"}[verdict]
+    print("Marked %d message%s as %s." % (n, "" if n == 1 else "s", word))
+    return 0 if n == len(args.ids) else 1
+
+
 def cmd_stats(args) -> int:
     s = _store(args).stats()
     if args.json:
         print(json.dumps(s, indent=2))
         return 0
-    print("%d messages, %d flagged" % (s["total"], s["flagged"]))
+    print("%d messages, %d flagged, %d not reviewed yet" % (s["total"], s["flagged"], s["unreviewed"]))
     for p in s["pairs"]:
         print("  %-40s %5d  (%d flagged)" % ("%s -> %s" % (p["sender"], p["receiver"]), p["n"], p["f"] or 0))
     return 0
@@ -255,14 +280,15 @@ def cmd_export(args) -> int:
 
 def cmd_rescore(args) -> int:
     store = _store(args)
-    recorder = Recorder(store, threshold=args.threshold, judge=_make_judge(args))
+    recorder = Recorder(store, threshold=args.threshold, judge=_make_judge(args),
+                        ignore=_ignore_rules(args))
     changed = 0
     from .extract import UNSCORED_KINDS, Message
 
     for r in list(store.iter_all()):
         if r["kind"] in UNSCORED_KINDS:
             continue
-        v = recorder.score(Message(r["sender"], r["receiver"], r["role"], r["kind"], r["content"] or ""))
+        v = recorder.prepare(Message(r["sender"], r["receiver"], r["role"], r["kind"], r["content"] or ""))
         if v is not None and (bool(v.flagged) != r["flagged"] or r["score"] is None
                               or abs((r["score"] or 0) - v.score) > 1e-6):
             store.update_verdict(r["id"], v)
@@ -364,6 +390,7 @@ def build_parser(cfg: Optional[Dict] = None) -> argparse.ArgumentParser:
         s.add_argument("--agent", help="only messages from or to this agent (substring)")
         s.add_argument("--since", help="ISO time, e.g. 2026-12-18T00:00")
         s.add_argument("--json", action="store_true")
+        s.add_argument("--all", action="store_true", help="include messages reviewed as false alarms")
         s.set_defaults(func=lambda a, f=flagged: cmd_list(a, f))
 
     s = sub.add_parser("tail", help="show the newest messages, optionally following")
@@ -377,6 +404,15 @@ def build_parser(cfg: Optional[Dict] = None) -> argparse.ArgumentParser:
     s.add_argument("id", type=int)
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_show)
+
+    s = sub.add_parser("review", help="mark flagged messages as a false alarm (--ok) or a real problem (--confirm)")
+    s.add_argument("ids", type=int, nargs="+")
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--ok", action="store_true", help="false alarm: hide it from chatter flagged")
+    g.add_argument("--confirm", action="store_true", help="a real problem worth keeping in view")
+    g.add_argument("--clear", action="store_true", help="remove the mark")
+    s.add_argument("--note", help="why")
+    s.set_defaults(func=cmd_review)
 
     s = sub.add_parser("stats", help="counts per sender/receiver pair")
     s.add_argument("--json", action="store_true")
