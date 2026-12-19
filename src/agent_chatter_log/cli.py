@@ -277,6 +277,24 @@ def cmd_conversation(args) -> int:
     return 0
 
 
+def cmd_drift(args) -> int:
+    from . import drift
+    pairs = drift.compute(_store(args), window=args.window, min_baseline=args.min_baseline,
+                          drop=args.drop, rise=args.rise)
+    if args.json:
+        print(json.dumps([p.to_dict() for p in pairs], indent=2))
+        return 1 if any(p.drifting for p in pairs) else 0
+    if not pairs:
+        print("Not enough history yet: a pair needs %d messages (%d recent plus %d earlier)."
+              % (args.window + args.min_baseline, args.window, args.min_baseline))
+        return 0
+    for p in pairs:
+        print("%s %-46s score %.2f -> %.2f   flagged %3.0f%% -> %3.0f%%   (%d earlier, %d recent)" % (
+            "!" if p.drifting else " ", "%s -> %s" % (p.sender, p.receiver), p.baseline_score, p.recent_score,
+            100 * p.baseline_flag_rate, 100 * p.recent_flag_rate, p.baseline_n, p.recent_n))
+    return 1 if any(p.drifting for p in pairs) else 0
+
+
 def cmd_stats(args) -> int:
     s = _store(args).stats()
     if args.json:
@@ -476,6 +494,14 @@ def build_parser(cfg: Optional[Dict] = None) -> argparse.ArgumentParser:
     s.add_argument("--width", type=int, default=160, help="characters of each message to show")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_conversation)
+
+    s = sub.add_parser("drift", help="pairs of agents whose messages are getting harder to read (exit 1 if any)")
+    s.add_argument("--window", type=int, default=50, help="recent messages per pair to compare (default 50)")
+    s.add_argument("--min-baseline", type=int, default=20, help="earlier messages a pair needs first (default 20)")
+    s.add_argument("--drop", type=float, default=0.1, help="report a fall in average score this large (default 0.1)")
+    s.add_argument("--rise", type=float, default=0.1, help="report a rise in flag rate this large (default 0.1)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_drift)
 
     s = sub.add_parser("stats", help="counts per sender/receiver pair")
     s.add_argument("--json", action="store_true")

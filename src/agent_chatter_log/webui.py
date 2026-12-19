@@ -111,7 +111,17 @@ def handle(handler) -> None:
                        % (_e(p["sender"]), _e(p["receiver"]), p["n"], p["f"] or 0) for p in stats["pairs"])
         kinds = "".join("<tr><td>%s</td><td>%d</td><td>%d</td></tr>" % (_e(k["kind"]), k["n"], k["f"] or 0)
                         for k in stats["kinds"])
-        body = (_header(stats, q) + "<main><h3>Busiest pairs</h3><table><tr><th>from</th><th>to</th>"
+        from . import drift
+        drifting = [d for d in drift.compute(store) if d.drifting]
+        drift_html = "".join(
+            "<tr class='flag'><td>%s</td><td>%s</td><td>%.2f → %.2f</td><td>%.0f%% → %.0f%%</td></tr>"
+            % (_e(d.sender), _e(d.receiver), d.baseline_score, d.recent_score, 100 * d.baseline_flag_rate,
+               100 * d.recent_flag_rate) for d in drifting)
+        drift_html = ("<h3>Drifting pairs</h3><table><tr><th>from</th><th>to</th><th>avg score</th>"
+                      "<th>flag rate</th></tr>%s</table>" % drift_html) if drifting else (
+            "<h3>Drifting pairs</h3><p class='muted'>None: no pair's newest 50 messages read worse than "
+            "its earlier ones.</p>")
+        body = (_header(stats, q) + "<main>" + drift_html + "<h3>Busiest pairs</h3><table><tr><th>from</th><th>to</th>"
                 "<th>messages</th><th>flagged</th></tr>%s</table><h3>Kinds</h3><table><tr><th>kind</th>"
                 "<th>messages</th><th>flagged</th></tr>%s</table></main>" % (rows, kinds))
         handler.send_bytes(200, "text/html; charset=utf-8", _page("Agent Chatter Log stats", body))
