@@ -28,7 +28,8 @@ from typing import Dict, Optional, Tuple
 from urllib.parse import unquote, urlsplit
 from urllib.request import getproxies, proxy_bypass
 
-from .extract import Context, detect_protocol, load_json, sha
+from .extract import (Context, Extracted, detect_protocol, generic_messages, load_json, parse_request,
+                      rpc_response_messages, sha)
 from .recorder import Exchange, Recorder
 from .store import now_iso
 
@@ -90,6 +91,52 @@ def _is_loopback_host(host_header: str, port: int) -> bool:
         return ipaddress.ip_address(name).is_loopback
     except ValueError:
         return False
+
+
+class LiveStream:
+    """Log an event stream event by event instead of when it ends.
+
+    MCP servers keep a GET event stream open for server-to-client messages, and
+    A2A peers stream task updates; waiting for the stream to close could mean
+    waiting for hours.
+    """
+
+    def __init__(self, ctx: Context, req: Extracted, recorder: Recorder):
+        self.ctx = ctx
+        self.req = req
+        self.recorder = recorder
+        self.buf = b""
+        self.conversation = "%s:%s:%s" % (ctx.protocol if ctx.protocol in ("mcp", "a2a") else "mcp", ctx.route,
+                                         ctx.session or ctx.agent)
+
+    def feed(self, chunk: bytes) -> None:
+        self.buf += chunk.replace(b"\r\n", b"\n")
+        while b"\n\n" in self.buf:
+            block, self.buf = self.buf.split(b"\n\n", 1)
+            self._event(block)
+
+    def close(self) -> None:
+        if self.buf.strip():
+            self._event(self.buf)
+        self.buf = b""
+
+    def _event(self, block: bytes) -> None:
+        data = b"\n".join(line[5:].lstrip(b" ") for line in block.split(b"\n") if line.startswith(b"data:"))
+        if not data.strip():
+            return
+        obj = load_json(data)
+        rpc = obj[0] if isinstance(obj, list) and obj else obj
+        if isinstance(rpc, dict) and rpc.get("jsonrpc") == "2.0":
+            ctx = self.ctx
+            if ctx.protocol not in ("mcp", "a2a"):
+                ctx = Context(ctx.agent, ctx.route, "mcp", ctx.path, ctx.receiver_hint, ctx.session)
+            msgs = rpc_response_messages(ctx, obj, self.req.rpc_methods)
+        else:
+            peer = self.ctx.receiver_hint or self.ctx.route
+            msgs = generic_messages(peer, self.ctx.agent, obj, data, "assistant")
+        if msgs:
+            self.recorder.submit_messages(msgs, conversation=self.conversation, channel="http",
+                                          route=self.ctx.route, protocol=self.ctx.protocol)
 
 
 class ChatterServer(ThreadingHTTPServer):
@@ -270,6 +317,16 @@ class ChatterHandler(BaseHTTPRequestHandler):
             return
 
         captured = bytearray()
+        live: Optional[LiveStream] = None
+        ctype = resp.getheader("Content-Type", "") or ""
+        if "text/event-stream" in ctype and (ctx.protocol in ("mcp", "a2a")
+                                             or (ctx.protocol == "generic" and self.command == "GET")):
+            req = parse_request(ctx, parsed, body)
+            if req.messages:
+                self.server.recorder.submit_messages(req.messages, conversation=req.conversation, channel="http",
+                                                     route=route.name, protocol=ctx.protocol)
+            live = LiveStream(ctx, req, self.server.recorder)
+            self.server.track(-1)  # a stream may stay open for hours; don't count it as pending
         try:
             self.send_response_only(resp.status, resp.reason)
             length = resp.getheader("Content-Length")
@@ -290,7 +347,9 @@ class ChatterHandler(BaseHTTPRequestHandler):
                     chunk = resp.read1(65536) if hasattr(resp, "read1") else resp.read(65536)
                     if not chunk:
                         break
-                    if len(captured) < MAX_CAPTURE:
+                    if live is not None:
+                        live.feed(chunk)
+                    elif len(captured) < MAX_CAPTURE:
                         captured.extend(chunk[: MAX_CAPTURE - len(captured)])
                     if chunked_out:
                         self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
@@ -304,11 +363,14 @@ class ChatterHandler(BaseHTTPRequestHandler):
             self.close_connection = True  # client went away; still log what we saw
         finally:
             conn.close()
+            if live is not None:
+                live.close()
+                self.server.track(1)  # balances the track(-1) in _dispatch
 
         if not self.server.quiet:
             sys.stderr.write("chatter: %s %s /%s%s -> %d (%d bytes)\n" % (
                 ctx.agent, self.command, route.name, tail.split("?", 1)[0], resp.status, len(captured)))
-        if self.command in ("POST", "PUT", "PATCH") or captured:
+        if live is None and (self.command in ("POST", "PUT", "PATCH") or captured):
             self.server.recorder.submit_exchange(Exchange(
                 ctx=ctx,
                 request_body=body[:MAX_CAPTURE],
