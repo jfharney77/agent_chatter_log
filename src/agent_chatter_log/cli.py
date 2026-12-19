@@ -47,6 +47,16 @@ def _make_judge(args) -> Optional[OllamaJudge]:
     return OllamaJudge(args.judge, url=args.judge_url)
 
 
+def _hooks(args):
+    from .alerts import CommandAlert, combine
+    cmd = args.alert_cmd or args.cfg.get("alert_cmd")
+    try:
+        command = CommandAlert(cmd, every=args.alert_every) if cmd else None
+    except ValueError as e:
+        raise SystemExit("chatter: %s" % e)
+    return combine(None if args.no_alerts else _alert, command)
+
+
 def _secret_opts(args) -> dict:
     return {"redact_secrets": not args.no_redact, "flag_secrets": not args.no_flag_secrets,
             "ignore": _ignore_rules(args)}
@@ -94,7 +104,7 @@ def cmd_serve(args) -> int:
         return 2
     store = _store(args)
     recorder = Recorder(store, threshold=args.threshold, judge=_make_judge(args),
-                        on_flag=None if args.no_alerts else _alert, **_secret_opts(args))
+                        on_flag=_hooks(args), **_secret_opts(args))
     server = make_server(args.host, args.port, routes, recorder, default_agent=args.agent, quiet=not args.verbose)
     stop_pruning = _start_pruner(store, args.retain_days, args.retain_rows)
     host = "[%s]" % args.host if ":" in args.host else args.host
@@ -308,7 +318,7 @@ def cmd_stdio(args) -> int:
         return 2
     store = _store(args)
     recorder = Recorder(store, threshold=args.threshold, judge=_make_judge(args),
-                        on_flag=None if args.no_alerts else _alert, **_secret_opts(args))
+                        on_flag=_hooks(args), **_secret_opts(args))
     try:
         return stdio_tap.run(cmd, recorder, args.name, agent=args.agent or "client", protocol=args.protocol)
     finally:
@@ -356,6 +366,13 @@ def build_parser(cfg: Optional[Dict] = None) -> argparse.ArgumentParser:
         sp.add_argument("--no-flag-secrets", action="store_true",
                         help="mask secrets but don't flag the messages that carry them")
 
+    def alert_opts(sp):
+        sp.add_argument("--no-alerts", action="store_true", help="don't print flagged messages to stderr")
+        sp.add_argument("--alert-cmd", metavar="CMD",
+                        help="run CMD (no shell) for each flagged message; JSON on stdin, summary as last argument")
+        sp.add_argument("--alert-every", type=float, default=10.0, metavar="SECONDS",
+                        help="at most one --alert-cmd run per sender/receiver pair this often (default 10)")
+
     def judge_opts(sp):
         sp.add_argument("--judge", metavar="MODEL", help="ask a local Ollama model about borderline messages")
         sp.add_argument("--judge-url", default="http://127.0.0.1:11434", help="Ollama URL (loopback only)")
@@ -370,7 +387,7 @@ def build_parser(cfg: Optional[Dict] = None) -> argparse.ArgumentParser:
     s.add_argument("--agent", help="label for the calling agent when the URL and headers don't name one")
     s.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD, help="flag below this score")
     s.add_argument("--jsonl", help="also append every logged message to this JSONL file")
-    s.add_argument("--no-alerts", action="store_true", help="don't print flagged messages to stderr")
+    alert_opts(s)
     s.add_argument("--allow-remote", action="store_true", help="allow listening on a non-loopback address")
     s.add_argument("-v", "--verbose", action="store_true", help="print one line per request")
     s.add_argument("--retain-days", type=float, help="delete messages older than this many days (checked hourly)")
@@ -448,7 +465,7 @@ def build_parser(cfg: Optional[Dict] = None) -> argparse.ArgumentParser:
     s.add_argument("--protocol", default="mcp", choices=["mcp", "a2a"])
     s.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD)
     s.add_argument("--jsonl")
-    s.add_argument("--no-alerts", action="store_true")
+    alert_opts(s)
     judge_opts(s)
     secret_opts(s)
     s.add_argument("command", nargs=argparse.REMAINDER, help="-- server command and arguments")

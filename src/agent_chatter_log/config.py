@@ -31,6 +31,7 @@ KEYS = {
     "alerts": ("no_alerts", True),
     "default_routes": ("no_default_routes", True),
     "verbose": ("verbose", False),
+    "alert_every": ("alert_every", False),
 }
 EXTRA_KEYS = {"routes", "ignore", "alert_cmd"}  # handled by the commands themselves
 
