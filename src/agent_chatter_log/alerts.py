@@ -9,6 +9,9 @@ script of your own. The command is run without a shell. It gets:
   ``CHATTER_SCORE`` and ``CHATTER_REASON`` in its environment
 * a one-line summary as its last argument
 
+The summary and the JSON hold text that agents wrote. Never use a command that
+would run its last argument as code (``sh -c``, ``powershell -Command``).
+
 To avoid a storm of pop-ups, each sender -> receiver pair alerts at most once
 per ``every`` seconds; the next alert says how many were held back.
 """

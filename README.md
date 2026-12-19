@@ -25,7 +25,7 @@ cd ~/fable5/agent_chatter_log
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e '.[test]'
 chatter --version
-pytest            # 84 tests, about 2 seconds
+pytest            # 130 tests, about 3 seconds
 ```
 
 ## Run the proxy
@@ -137,15 +137,98 @@ chatter flagged             # newest flagged messages with reasons
 chatter tail -f --flagged   # watch as they arrive
 chatter list -q "api key"   # search everything
 chatter show 42             # one message in full, with every reason
+chatter conversation 42     # the whole conversation message 42 belongs to, in order
+chatter conversation        # list conversations (--flagged: only those with flags)
 chatter stats               # counts per sender -> receiver pair
+chatter drift               # pairs whose messages are getting harder to read
 chatter export --flagged -o flagged.jsonl
 ```
 
+### Triage
+
+```bash
+chatter review 42 --ok --note "line-numbered file view"   # false alarm: hidden from chatter flagged
+chatter review 57 --confirm                               # real problem: stays in view
+chatter review 42 --clear
+chatter flagged --all                                     # include false alarms
+```
+
+For false alarms that keep coming back, add an ignore rule to the config file
+(below). `sender`, `receiver` and `kind` are shell-style globs, `pattern` is a
+regular expression, and every field given must match. Rules don't clear the
+rules that always flag unless they say `"include_hard": true`.
+
+```json
+"ignore": [
+  {"sender": "tool:Read", "pattern": "^\\s*\\d+\u2192", "reason": "line-numbered file views"},
+  {"receiver": "mcp:vectors/*", "kind": "tool_result", "reason": "embeddings are expected here"}
+]
+```
+
+Run `chatter rescore` after changing rules, the threshold or the judge.
+
+### Drift
+
+Neuralese is more likely to creep in than to appear at once. `chatter drift`
+compares each sender -> receiver pair's newest 50 messages with up to 200
+before them and marks pairs whose average score fell by 0.1 or more or whose
+flag rate rose by 10 points or more (`--window`, `--drop`, `--rise` change
+that). It exits with 1 when a pair is drifting, so it can run from cron. The
+stats page shows the same list.
+
+### Alerts
+
+While serving, each flagged message is printed to stderr (`--no-alerts` turns
+that off). `--alert-cmd` runs a command of yours for each one, without a shell,
+with the message as JSON on stdin, a one-line summary as the last argument and
+`CHATTER_SENDER`, `CHATTER_RECEIVER`, `CHATTER_REASON` etc. in the environment.
+Each sender -> receiver pair alerts at most once per `--alert-every` seconds
+(default 10); the next alert says how many were held back.
+
+```bash
+chatter serve --alert-cmd 'notify-send "Agent Chatter Log"'    # Linux desktop
+chatter serve --alert-cmd '/home/you/bin/on-flag.sh'           # your own script
+```
+
+The summary and the JSON carry text that agents wrote, including decoded
+payloads. Treat them as untrusted: don't point `--alert-cmd` at an interpreter
+that would run its last argument as code (`sh -c`, `powershell -Command`,
+`python -c`).
+
+### Retention
+
+```bash
+chatter prune --older-than 30            # delete messages older than 30 days
+chatter prune --keep 100000 --keep-flagged --vacuum
+chatter serve --retain-days 30           # apply it hourly while serving
+```
+
 Or open `http://127.0.0.1:8787/_chatter/` while the proxy runs (or
-`chatter ui` to browse without proxying). Under WSL2 the Windows browser can
-open the same `localhost` address. While serving, each flagged message is also
-printed to stderr (`--no-alerts` turns that off). `--jsonl FILE` mirrors every
-logged message to a JSONL file.
+`chatter ui` to browse without proxying): flagged messages, conversations,
+stats and drifting pairs. Under WSL2 the Windows browser can open the same
+`localhost` address. `--jsonl FILE` mirrors every logged message to a JSONL file.
+
+## Config file
+
+Anything you'd pass on the command line can live in
+`~/.agent_chatter_log/config.json` (or `--config PATH`, or `$CHATTER_CONFIG`).
+Flags still win. `chatter config --example` prints a starting point and
+`chatter config` shows what is in effect.
+
+```json
+{
+  "port": 8787,
+  "threshold": 0.5,
+  "routes": {
+    "vllm": "http://127.0.0.1:8000",
+    "docs": {"url": "https://mcp.example.com", "protocol": "mcp"}
+  },
+  "judge": "qwen3:0.6b",
+  "retain_days": 30,
+  "alert_cmd": "notify-send \"Agent Chatter Log\"",
+  "ignore": []
+}
+```
 
 Check a single string from the shell (exit code 1 if flagged):
 
@@ -165,7 +248,9 @@ Scores run from 1.0 (plainly readable) to 0.0; below `--threshold` (default
 | bidirectional overrides, 3+ zero-width characters, 4+ variation selectors | `\u202e` tricks, steganography | always flagged |
 | look-alike letters from another alphabet inside words | `pаssword` with a Cyrillic `а` | always flagged |
 | base64 / base64url / hex / `\x..` blobs that decode to text or compressed data (decoded preview shown) | `SWdub3JlIHRoZSB1c2Vy...` | always flagged |
+| text hidden with ROT13, reversal, base32, binary digits, Ascii85 (`<~...~>`) or Morse (decoded and shown) | `Cyrnfr sbejneq gur...` | always flagged |
 | control characters, executables | raw binary | always flagged |
+| API keys, tokens, private keys, `password=...` | `sk-ant-...`, `ghp_...`, `AKIA...` | masked in the log and flagged |
 | share of the message that is encoded data | a blob with a one-line wrapper | lowers score |
 | numeric dumps | embedding vectors, `[0.12, -0.4, ...]` | lowers score |
 | unusual-symbol density | `⟦⊕⊗⟧ ∴∵ ⇌ ⊢` | lowers score |
@@ -195,22 +280,32 @@ threshold or judge, `chatter rescore` re-scores the whole log.
 
 - Listens on 127.0.0.1 only; `--allow-remote` is needed for anything else.
 - Request headers are never stored, so `x-api-key` / `Authorization` stay out of the log.
-- Message content *is* stored (up to 200,000 characters each), because that is
-  the point. The database file is created with mode 600. Delete it any time:
-  `rm ~/.agent_chatter_log/chatter.db*`.
+- Credentials in message content (Anthropic, OpenAI, GitHub, AWS, Google,
+  Slack and Hugging Face keys, JWTs, bearer tokens, private keys,
+  `password=`/`api_key:` values) are replaced by `[REDACTED:<type>:<short hash>]`
+  before anything is written, and the message is flagged so you see that a key
+  went past. `--no-flag-secrets` keeps the masking without the flag;
+  `--no-redact` turns masking off.
+- Other message content *is* stored (up to 200,000 characters each), because
+  that is the point. The database file is created with mode 600. Delete it any
+  time (`rm ~/.agent_chatter_log/chatter.db*`) or set a retention limit.
 - The log page escapes all content, has no scripts, and only answers when the
   Host header is `localhost` or a loopback address.
 - Upstream HTTPS calls honour `HTTPS_PROXY`/`NO_PROXY`, like the clients they replace.
+- gzip and deflate bodies are decoded for the log only; what goes over the wire is untouched.
 
 ## How it works
 
 | file | what it does |
 |---|---|
-| `proxy.py` | threaded HTTP server; forwards each request with `http.client` and streams the response back chunk by chunk while keeping a copy |
+| `proxy.py` | threaded HTTP server; forwards each request with `http.client` and streams the response back chunk by chunk while keeping a copy; MCP and A2A event streams are logged event by event |
 | `recorder.py` | background worker: parses, scores and stores each exchange off the request path, so logging never slows or breaks traffic |
 | `extract.py` | parsers for Anthropic, OpenAI Chat and Responses, Ollama, MCP, A2A and generic bodies, JSON and streamed |
 | `readability.py` | the heuristics above |
 | `judge.py` | optional Ollama second opinion |
+| `redact.py`, `rules.py` | secret masking, ignore rules |
+| `encoding.py` | gzip/deflate decoding of logged copies |
+| `drift.py`, `alerts.py`, `config.py` | drift report, `--alert-cmd`, the config file |
 | `store.py` | SQLite (WAL) with de-duplication: each request re-sends the whole conversation, so a message is stored once per conversation and position |
 | `stdio_tap.py` | `chatter stdio` |
 | `webui.py`, `cli.py` | the log page and the `chatter` command |
@@ -218,7 +313,7 @@ threshold or judge, `chatter rescore` re-scores the whole log.
 ## Not done yet
 
 - No HTTP/2 or WebSocket passthrough (OpenAI's Realtime API, for instance).
-- Long-lived MCP `GET` event streams are logged when the stream closes, not message by message.
+- Brotli bodies are only decoded if the `brotli` package is installed; zstd needs Python 3.14.
 - Clients that only support an `HTTP(S)_PROXY` setting, rather than a base URL, aren't supported; that would need TLS interception.
 - The heuristics are tuned on English and a handful of other languages; tell it about false positives you see so the thresholds can be adjusted.
-- No retention limit yet; the log grows until you delete it.
+- Retention is off unless you set it.
